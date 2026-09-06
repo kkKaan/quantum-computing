@@ -1,0 +1,16 @@
+# Runtime dependencies for the simulations in source/.
+# Qiskit 2.x: the 1.x APIs used previously (Aer.get_backend, MCMT,
+# GroverOperator, channel="ibm_quantum") are deprecated or removed.
+qiskit>=2.0
+qiskit-aer>=0.15
+numpy>=1.23
+
+# Optional, per script:
+#   qiskit-ibm-runtime>=0.30   grover.py --hardware
+#   amazon-braket-sdk>=1.100   source/simon/simon_amazon*.py
+#   matplotlib>=3.7            benchmark plotting
+#   pytest>=8.0                the test suites
+
+# Reference decoders for research/qldpc/benchmark.py:
+#   ldpc>=2.4                  BP+OSD baseline the results are validated against
+#   stim>=1.13                 circuit-level noise (not yet used)

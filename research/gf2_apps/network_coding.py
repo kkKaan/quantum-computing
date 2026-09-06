@@ -138,14 +138,39 @@ class NetworkCoder:
         elapsed = time.time() - start_time
         return original_packets, elapsed
 
+    @staticmethod
+    def _gf2_rank(vectors):
+        """Rank of a set of binary vectors over GF(2)."""
+        packed = [
+            int("".join(str(int(b)) for b in reversed(list(v))), 2) for v in vectors
+        ]
+        n_cols = len(list(vectors[0]))
+        rank, bit = 0, 1
+        for _ in range(n_cols):
+            pivot = next((i for i in range(rank, len(packed)) if packed[i] & bit), None)
+            if pivot is not None:
+                packed[rank], packed[pivot] = packed[pivot], packed[rank]
+                for i in range(rank + 1, len(packed)):
+                    if packed[i] & bit:
+                        packed[i] ^= packed[rank]
+                rank += 1
+            bit <<= 1
+        return rank
+
     def _is_independent_set(self, vectors):
-        """Check if vectors are linearly independent over GF(2)."""
+        """Check if vectors are linearly independent over GF(2).
+
+        This must be GF(2) rank, not real rank. np.linalg.matrix_rank on a
+        float copy answers a different question and disagrees on roughly 9% of
+        random binary matrices: [[1,1,0],[0,1,1],[1,0,1]] has real rank 3 but
+        GF(2) rank 2, because the three rows XOR to zero. Since GF(2)
+        independence is exactly the decodability condition for linear network
+        coding, the real-rank version reported undecodable sets as decodable.
+        """
         if not vectors:
             return True
 
-        matrix = np.array(vectors, dtype=float)
-        rank = np.linalg.matrix_rank(matrix)
-        return rank == len(vectors)
+        return self._gf2_rank(vectors) == len(vectors)
 
     def _solve_gf2_system_bitwise(self, matrix, vector):
         """
@@ -194,24 +219,104 @@ class ErasureDecoder:
         self.n = n
         self.redundancy = n - k
 
-    def generate_generator_matrix(self):
-        """Generate systematic generator matrix [I | P]."""
-        # Identity matrix for systematic part
-        generator = []
+    def generate_generator_matrix(self, attempts=25):
+        """Generate a systematic generator matrix [I | P] over GF(2).
 
-        # Add identity matrix
-        for i in range(self.k):
-            row = [0] * self.n
-            row[i] = 1
-            generator.append(row)
+        :param attempts: How many random parity matrices to try before
+            returning the best one found.
+        :return: The k x n generator matrix.
 
-        # Add parity part (random for demonstration)
-        for i in range(self.k):
-            for j in range(self.k, self.n):
-                generator[i][j] = random.randint(0, 1)
+        Note:
+            No binary code with these parameters is MDS. Reed-Solomon-style
+            "any k of n packets suffice" needs an extension field GF(2^m);
+            over GF(2) some erasure patterns are simply unrecoverable no
+            matter how the parity is chosen. What this does is reject the
+            degenerate draws -- an all-zero parity column, or two identical
+            columns, neither of which adds any recovery capability -- and keep
+            the draw that recovers the most erasure patterns. Use
+            :meth:`erasure_recovery_rate` to see what a given matrix achieves.
+        """
+        best, best_score = None, -1
 
-        self.generator_matrix = generator
-        return generator
+        for _ in range(attempts):
+            generator = []
+            for i in range(self.k):
+                row = [0] * self.n
+                row[i] = 1
+                generator.append(row)
+            for i in range(self.k):
+                for j in range(self.k, self.n):
+                    generator[i][j] = random.randint(0, 1)
+
+            columns = [tuple(generator[i][j] for i in range(self.k)) for j in range(self.k, self.n)]
+            if any(not any(c) for c in columns):
+                continue  # an all-zero parity column carries no information
+            if len(set(columns)) != len(columns):
+                continue  # duplicate parity columns are redundant with each other
+
+            self.generator_matrix = generator
+            score = self.erasure_recovery_rate(samples=200)
+            if score > best_score:
+                best, best_score = [r[:] for r in generator], score
+            if best_score == 1.0:
+                break
+
+        if best is None:  # every draw was degenerate; fall back to the last one
+            best = generator
+
+        self.generator_matrix = best
+        return best
+
+    def erasure_recovery_rate(self, max_losses=None, samples=None):
+        """Fraction of erasure patterns this generator matrix can recover.
+
+        :param max_losses: Largest number of simultaneous losses to consider;
+            defaults to the number of parity packets.
+        :param samples: If given, estimate from this many random patterns
+            instead of enumerating them. The number of patterns grows as
+            C(n, r), so exhaustive scoring is only affordable for small codes.
+        :return: Fraction in [0, 1].
+        """
+        import itertools
+
+        max_losses = self.n - self.k if max_losses is None else max_losses
+
+        if samples is not None:
+            patterns = [
+                tuple(random.sample(range(self.n), random.randint(0, max_losses)))
+                for _ in range(samples)
+            ]
+        else:
+            patterns = [
+                losses
+                for r in range(max_losses + 1)
+                for losses in itertools.combinations(range(self.n), r)
+            ]
+
+        recoverable = total = 0
+        for losses in patterns:
+            total += 1
+            kept = [i for i in range(self.n) if i not in losses]
+            basis = []
+            rank = 0
+            for pos in kept:
+                if pos < self.k:
+                    row = [0] * self.k
+                    row[pos] = 1
+                else:
+                    row = [self.generator_matrix[j][pos] for j in range(self.k)]
+                packed = int("".join(str(b) for b in reversed(row)), 2)
+                for pivot in basis:
+                    packed = min(packed, packed ^ pivot)
+                if packed:
+                    basis.append(packed)
+                    basis.sort(reverse=True)
+                    rank += 1
+                    if rank == self.k:
+                        break
+            recoverable += rank == self.k
+
+        return recoverable / total if total else 1.0
 
     def encode_systematic_bitwise(self, data_packets):
         """Encode data packets into codeword."""
@@ -246,27 +351,52 @@ class ErasureDecoder:
 
         start_time = time.time()
 
-        # Extract generator submatrix for received positions
+        # Extract generator submatrix for received positions.
         received_positions = [i for i in range(self.n) if i not in erasure_positions]
-        selected_positions = received_positions[:self.k]
 
-        submatrix = []
-        for pos in selected_positions:
-            if pos < self.k:  # Data packet
+        def generator_row(pos):
+            """The coefficient row describing how packet `pos` was built."""
+            if pos < self.k:  # systematic packet: it *is* data packet `pos`
                 row = [0] * self.k
                 row[pos] = 1
+                return row
+            return [self.generator_matrix[j][pos] for j in range(self.k)]
+
+        # Greedily pick k received packets whose rows are independent over
+        # GF(2), rather than blindly taking the first k. Any k survivors need
+        # not span the message space -- losing a data packet whose only parity
+        # coverage sits outside the first k made an otherwise recoverable
+        # erasure pattern look unrecoverable.
+        submatrix, selected_positions, basis = [], [], []
+        for pos in received_positions:
+            row = generator_row(pos)
+            packed = int("".join(str(b) for b in reversed(row)), 2)
+            reduced = packed
+            for pivot in basis:
+                reduced = min(reduced, reduced ^ pivot)
+            if reduced:
+                basis.append(reduced)
+                basis.sort(reverse=True)
                 submatrix.append(row)
-            else:  # Parity packet
-                parity_idx = pos - self.k
-                row = [self.generator_matrix[j][pos] for j in range(self.k)]
-                submatrix.append(row)
+                selected_positions.append(pos)
+                if len(submatrix) == self.k:
+                    break
+
+        if len(submatrix) < self.k:
+            raise ValueError(
+                "surviving packets do not span the message space; "
+                f"rank {len(submatrix)} of {self.k} required"
+            )
 
         # Decode using bitwise solver
         packet_size = len(received_packets[0])
         decoded_data = []
 
         for bit_pos in range(packet_size):
-            bit_vector = [received_packets[i][bit_pos] for i in range(self.k)]
+            # received_packets is aligned with received_positions, so map the
+            # chosen positions back to their packets.
+            index_of = {pos: i for i, pos in enumerate(received_positions)}
+            bit_vector = [received_packets[index_of[pos]][bit_pos] for pos in selected_positions]
             solution_bits = self._solve_systematic_gf2(submatrix, bit_vector, selected_positions)
 
             if bit_pos == 0:
@@ -278,18 +408,52 @@ class ErasureDecoder:
         elapsed = time.time() - start_time
         return decoded_data, elapsed
 
-    def _solve_systematic_gf2(self, matrix, vector, positions):
-        """Solve systematic equation system."""
-        # For systematic codes, this is often simpler
-        solution = [0] * self.k
+    def _solve_systematic_gf2(self, matrix, vector, positions=None):
+        """Solve ``matrix @ x = vector`` over GF(2) by Gaussian elimination.
 
-        for i, pos in enumerate(positions):
-            if pos < self.k:  # Direct data packet
-                solution[pos] = vector[i]
+        :param matrix: k x k binary coefficient matrix.
+        :param vector: Right-hand side of length k.
+        :param positions: Unused; kept so existing callers keep working.
+        :return: The solution vector, length k.
+        :raises ValueError: If the system is singular over GF(2), which means
+            the surviving packets do not determine the original data.
 
-        # For parity equations, solve remaining unknowns
-        # (Simplified implementation)
-        return solution
+        This used to copy surviving systematic packets straight through and
+        leave every erased one at zero -- the comment called it a "simplified
+        implementation". The effect was that erasures confined to parity
+        packets appeared to decode, while losing any *data* packet silently
+        returned zeros for it. That is precisely the case erasure coding
+        exists to handle, and the demo reported it as a recovery failure with
+        no indication of why.
+        """
+        n = self.k
+        # Pack each row plus its RHS bit into one integer: bit n is the RHS.
+        rows = [
+            int("".join(str(b) for b in reversed(matrix[i])), 2) | (int(vector[i]) & 1) << n
+            for i in range(n)
+        ]
+
+        pivot_of_col = {}
+        row_index = 0
+        for col in range(n):
+            bit = 1 << col
+            pivot = next((i for i in range(row_index, n) if rows[i] & bit), None)
+            if pivot is None:
+                continue
+            rows[row_index], rows[pivot] = rows[pivot], rows[row_index]
+            for i in range(n):
+                if i != row_index and rows[i] & bit:
+                    rows[i] ^= rows[row_index]
+            pivot_of_col[col] = row_index
+            row_index += 1
+
+        if len(pivot_of_col) < n:
+            raise ValueError(
+                "surviving packets do not span the message space; "
+                f"rank {len(pivot_of_col)} of {n} required"
+            )
+
+        return [(rows[pivot_of_col[col]] >> n) & 1 for col in range(n)]
 
 
 def benchmark_network_coding():
@@ -320,9 +484,13 @@ def benchmark_network_coding():
         coded_packets, encode_time = coder.encode_packets_bitwise(original_packets)
         print(f"  Encoding time: {encode_time*1000:.3f} ms")
 
-        # Simulate packet loss (receive exactly k packets)
-        received_packets = coded_packets[:k]
-        received_coeffs = coder.encoding_matrix[:k]
+        # A receiver collects coded packets until k of them are linearly
+        # independent, so it must be handed more than k. Exactly k random
+        # GF(2) vectors are all-independent only about 29% of the time
+        # (prod(1 - 2**-i)), which is why passing coded_packets[:k] made this
+        # benchmark report a decoding failure on most runs.
+        received_packets = coded_packets
+        received_coeffs = coder.encoding_matrix
 
         # Decode
         try:
