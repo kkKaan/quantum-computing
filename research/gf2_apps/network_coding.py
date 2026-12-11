@@ -16,6 +16,7 @@ Applications:
 - 5G network slicing
 """
 
+import math
 import numpy as np
 import random
 import time
@@ -275,6 +276,8 @@ class ErasureDecoder:
         :param samples: If given, estimate from this many random patterns
             instead of enumerating them. The number of patterns grows as
             C(n, r), so exhaustive scoring is only affordable for small codes.
+            The patterns are drawn uniformly from the same set the exhaustive
+            count enumerates, so both modes estimate the same quantity.
         :return: Fraction in [0, 1].
         """
         import itertools
@@ -282,9 +285,15 @@ class ErasureDecoder:
         max_losses = self.n - self.k if max_losses is None else max_losses
 
         if samples is not None:
+            # A loss count r covers C(n, r) patterns, so it must be drawn with
+            # that weight. Drawing r uniformly over-samples the few patterns
+            # with little loss, which are the easiest to recover, and inflated
+            # the estimate well above the exhaustive rate.
+            counts = range(max_losses + 1)
+            weights = [math.comb(self.n, r) for r in counts]
             patterns = [
-                tuple(random.sample(range(self.n), random.randint(0, max_losses)))
-                for _ in range(samples)
+                tuple(random.sample(range(self.n), r))
+                for r in random.choices(counts, weights=weights, k=samples)
             ]
         else:
             patterns = [
@@ -345,6 +354,10 @@ class ErasureDecoder:
     def decode_erasures_bitwise(self, received_packets, erasure_positions):
         """
         Decode original data from received packets with erasures.
+
+        :param received_packets: Every surviving packet, in position order:
+            one for each position not listed in ``erasure_positions``.
+        :param erasure_positions: Positions of the lost packets.
         """
         if len(received_packets) < self.k:
             raise ValueError(f"Need at least {self.k} packets to decode")
@@ -353,6 +366,11 @@ class ErasureDecoder:
 
         # Extract generator submatrix for received positions.
         received_positions = [i for i in range(self.n) if i not in erasure_positions]
+        if len(received_packets) != len(received_positions):
+            raise ValueError(
+                f"expected one packet per surviving position ({len(received_positions)}), "
+                f"got {len(received_packets)}"
+            )
 
         def generator_row(pos):
             """The coefficient row describing how packet `pos` was built."""
@@ -540,9 +558,10 @@ def demo_content_distribution():
     print(f"Lost {num_losses} packets at positions {loss_positions}")
     print(f"Received {len(received_packets)} out of {n} packets")
 
-    # Decode
+    # Decode. The decoder needs every survivor: it picks k independent ones
+    # itself, and the first k need not be independent.
     try:
-        decoded_data, decode_time = erasure_coder.decode_erasures_bitwise(received_packets[:k],
+        decoded_data, decode_time = erasure_coder.decode_erasures_bitwise(received_packets,
                                                                           loss_positions)
         print(f"Decoding completed in {decode_time*1000:.3f} ms")
 
@@ -550,7 +569,7 @@ def demo_content_distribution():
         success = all(file_data[i] == decoded_data[i] for i in range(k))
         print(f"File recovery successful: {success}")
 
-    except Exception as e:
+    except ValueError as e:  # an unrecoverable loss pattern; anything else is a bug
         print(f"Decoding failed: {e}")
 
 

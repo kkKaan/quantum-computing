@@ -9,6 +9,7 @@ choosing the wrong coset.
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,16 @@ import numpy as np
 
 if TYPE_CHECKING:
     from codes import CSSCode
+
+
+def stable_seed(*parts: object) -> int:
+    """A seed derived from ``parts`` that is the same in every Python process.
+
+    ``hash()`` will not do: string hashes are salted per process
+    (PYTHONHASHSEED), so a seed built from one changes on every run and the
+    numbers it produces cannot be reproduced.
+    """
+    return zlib.crc32("|".join(repr(part) for part in parts).encode())
 
 
 @dataclass

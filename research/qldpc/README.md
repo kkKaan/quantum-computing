@@ -18,7 +18,7 @@ GF(2) — which is what `gf2` is for.
 | `decoders.py` | min-sum BP, OSD-0, and BP+OSD |
 | `simulation.py` | Monte Carlo logical error rates with standard errors |
 | `benchmark.py` | comparison against the `ldpc` reference package |
-| `tests/` | 42 tests, all asserting outcomes |
+| `tests/` | 49 tests, all asserting outcomes |
 
 ```bash
 pip install gf2 numpy
@@ -47,27 +47,33 @@ must.
 
 ## Validation against the reference
 
-Same codes, same error samples from a shared seed, same grading criterion,
-400 trials per point:
+Same codes, same error samples, same decoder settings (min-sum BP with the same
+scaling factor and iteration cap, then OSD-0), same grading criterion, 400
+trials per point. Each point's seed is fixed and recorded in the JSON output,
+so `python benchmark.py --quick` reproduces these numbers exactly:
 
 | code | n | p | this implementation | `ldpc` reference |
 |---|---:|---:|---|---|
-| surface d=3 | 13 | 0.03 | 0.035 ± 0.013 | 0.030 ± 0.012 |
-| surface d=3 | 13 | 0.06 | 0.070 ± 0.018 | 0.050 ± 0.015 |
-| surface d=3 | 13 | 0.10 | 0.175 ± 0.027 | 0.165 ± 0.026 |
-| surface d=5 | 41 | 0.03 | 0.005 ± 0.005 | 0.000 ± 0.000 |
-| surface d=5 | 41 | 0.06 | 0.040 ± 0.014 | 0.060 ± 0.017 |
-| surface d=5 | 41 | 0.10 | 0.205 ± 0.029 | 0.190 ± 0.028 |
+| surface d=3 | 13 | 0.03 | 0.022 ± 0.007 | 0.020 ± 0.007 |
+| surface d=3 | 13 | 0.06 | 0.075 ± 0.013 | 0.075 ± 0.013 |
+| surface d=3 | 13 | 0.10 | 0.163 ± 0.018 | 0.177 ± 0.019 |
+| surface d=5 | 41 | 0.03 | 0.003 ± 0.002 | 0.003 ± 0.002 |
+| surface d=5 | 41 | 0.06 | 0.052 ± 0.011 | 0.045 ± 0.010 |
+| surface d=5 | 41 | 0.10 | 0.175 ± 0.019 | 0.175 ± 0.019 |
 
 Every point agrees within error bars. Two sanity signals fall out of the same
-table: d=5 beats d=3 at low noise, which is what code distance buys, and the
-ordering reverses by p = 0.10, which is the expected behaviour above threshold.
+table: d=5 beats d=3 at low noise, which is what code distance buys, and by
+p = 0.10 that advantage is gone, with the two distances level within error
+bars, which is the expected behaviour near threshold.
 
 ## On speed
 
-`ldpc` is 2–15× faster here, and that gap widens with n. It is a compiled C++
-extension; this is Python, NumPy and `gf2`. **That comparison is context, not a
-result** — the result is the agreement in the table above.
+`ldpc` decodes roughly 100–300× faster here: 105–280× in the run behind the
+table, and the gap widens with n and with p. Only decoding is timed; sampling
+the errors and grading the corrections are shared work and are left out. `ldpc`
+is a compiled C++ extension; this is Python, NumPy and `gf2`. **That
+comparison is context, not a result** — the result is the agreement in the
+table above.
 
 If you need throughput, use `ldpc`. What this implementation is for is being
 readable and modifiable: the OSD information-set selection is a dozen lines you

@@ -21,7 +21,28 @@ import numpy as np
 import random
 import time
 from gf2_solver import (pack_vector, unpack_vector, gaussian_elimination_GF2_bitwise,
-                        get_secret_integer_bitwise, get_secret_integer_generic)
+                        get_secret_integer_generic, gf2_rank_bitwise, solve_gf2_bitwise)
+
+
+def _parity_checks_hold(checks, pattern, syndrome):
+    """Does checks @ pattern == syndrome over GF(2)? pattern is a bit string."""
+    bits = [int(b) for b in pattern]
+    return all(sum(h & b for h, b in zip(row, bits)) & 1 == s for row, s in zip(checks, syndrome))
+
+
+def _pauli_phase(x1, z1, x2, z2):
+    """Power of i picked up multiplying the single-qubit Paulis (x1, z1) and (x2, z2).
+
+    The function g of Aaronson and Gottesman, "Improved simulation of
+    stabilizer circuits" (2004); x = z = 1 stands for Y.
+    """
+    if x1 == 0 and z1 == 0:
+        return 0
+    if x1 == 1 and z1 == 1:
+        return z2 - x2
+    if x1 == 1:
+        return z2 * (2 * x2 - 1)
+    return x2 * (1 - 2 * z2)
 
 
 class QuantumErrorCorrection:
@@ -102,50 +123,35 @@ class QuantumErrorCorrection:
         """
         Decode quantum error syndrome using optimized GF(2) operations.
         This is the critical performance bottleneck in real-time QEC.
+
+        Returns (x_correction, z_correction, elapsed). Each correction is a bit
+        string over the qubits that reproduces its syndrome -- H_z @ x_correction
+        == error_syndrome_z and H_x @ z_correction == error_syndrome_x -- or None
+        when no error pattern produces that syndrome. An empty syndrome gives an
+        empty string.
+
+        The correction is the solution of the linear system, not the most
+        likely error: on the Steane code it can turn a single-qubit error into
+        a logical one. Minimum-weight decoding is a search on top of this.
         """
         start_time = time.time()
 
-        # Decode X errors using Z syndrome
-        if error_syndrome_z and len(error_syndrome_z) > 0:
-            try:
-                if len(self.H_z) > 0 and len(self.H_z[0]) > len(error_syndrome_z):
-                    # Augment the parity check matrix with syndrome
-                    augmented_z = []
-                    for i, row in enumerate(self.H_z):
-                        if i < len(error_syndrome_z):
-                            augmented_z.append(row + [error_syndrome_z[i]])
-                        else:
-                            augmented_z.append(row + [0])
-
-                    x_correction, _ = get_secret_integer_bitwise(augmented_z)
-                else:
-                    x_correction = "0" * len(error_syndrome_z)
-            except:
-                x_correction = "0" * len(error_syndrome_z)
-        else:
-            x_correction = ""
-
-        # Decode Z errors using X syndrome
-        if error_syndrome_x and len(error_syndrome_x) > 0:
-            try:
-                if len(self.H_x) > 0 and len(self.H_x[0]) > len(error_syndrome_x):
-                    augmented_x = []
-                    for i, row in enumerate(self.H_x):
-                        if i < len(error_syndrome_x):
-                            augmented_x.append(row + [error_syndrome_x[i]])
-                        else:
-                            augmented_x.append(row + [0])
-
-                    z_correction, _ = get_secret_integer_bitwise(augmented_x)
-                else:
-                    z_correction = "0" * len(error_syndrome_x)
-            except:
-                z_correction = "0" * len(error_syndrome_x)
-        else:
-            z_correction = ""
+        # X errors are seen by the Z checks, Z errors by the X checks.
+        x_correction = self._solve_for_correction(self.H_z, error_syndrome_z)
+        z_correction = self._solve_for_correction(self.H_x, error_syndrome_x)
 
         elapsed = time.time() - start_time
         return x_correction, z_correction, elapsed
+
+    @staticmethod
+    def _solve_for_correction(checks, syndrome):
+        """A pattern e with checks @ e == syndrome, as a bit string, or None."""
+        if not syndrome:
+            return ""
+        # Solve H e = s itself. The null space of H augmented with s answers a
+        # different question and returned n + 1 bits that ignored the syndrome.
+        bits = solve_gf2_bitwise(checks, syndrome)
+        return None if bits is None else "".join(str(b) for b in bits)
 
     def simulate_error_correction_cycle(self, error_rate=0.01, num_cycles=100):
         """Simulate multiple QEC cycles with random errors."""
@@ -167,8 +173,11 @@ class QuantumErrorCorrection:
             x_corr, z_corr, decode_time = self.syndrome_decode_bitwise(syndrome_x, syndrome_z)
             total_decode_time += decode_time
 
-            # Check if correction was successful (simplified)
-            if x_corr or z_corr:
+            # A correction counts only if it reproduces its syndrome. A syndrome
+            # that no error pattern produces gets no correction at all.
+            if (x_corr is not None and z_corr is not None
+                    and _parity_checks_hold(self.H_z, x_corr, syndrome_z)
+                    and _parity_checks_hold(self.H_x, z_corr, syndrome_x)):
                 successful_corrections += 1
 
         avg_decode_time = total_decode_time / num_cycles
@@ -226,13 +235,19 @@ class CliffordSimulator:
 
         # CNOT: X_c -> X_c X_t, Z_t -> Z_c Z_t, others unchanged
         for i in range(2 * self.n):
+            row = self.stabilizer_matrix[i]
+            x_c, z_c = row[control], row[self.n + control]
+            x_t, z_t = row[target], row[self.n + target]
+
+            # Sign first, from the bits before the update (Aaronson-Gottesman):
+            # e.g. Y_c Y_t -> -X_c Z_t.
+            row[2 * self.n] ^= x_c & z_t & (x_t ^ z_c ^ 1)
+
             # X part: if X_c then also X_t
-            if self.stabilizer_matrix[i][control]:
-                self.stabilizer_matrix[i][target] ^= 1
+            row[target] = x_t ^ x_c
 
             # Z part: if Z_t then also Z_c
-            if self.stabilizer_matrix[i][self.n + target]:
-                self.stabilizer_matrix[i][self.n + control] ^= 1
+            row[self.n + control] = z_c ^ z_t
 
         elapsed = time.time() - start_time
         return elapsed
@@ -241,12 +256,13 @@ class CliffordSimulator:
         """Apply phase gate S using bitwise operations."""
         start_time = time.time()
 
-        # S: X -> Y = iXZ, Z -> Z
+        # S: X -> Y, Y -> -X, Z -> Z
         for i in range(2 * self.n):
-            # If X_i is present, add Z_i and update phase
+            # If X_i is present, toggle Z_i. Only Y (Z_i already present)
+            # picks up a sign; flipping it for X too turned X into -Y.
             if self.stabilizer_matrix[i][qubit]:
+                self.stabilizer_matrix[i][2 * self.n] ^= self.stabilizer_matrix[i][self.n + qubit]
                 self.stabilizer_matrix[i][self.n + qubit] ^= 1
-                self.stabilizer_matrix[i][2 * self.n] ^= 1
 
         elapsed = time.time() - start_time
         return elapsed
@@ -255,42 +271,60 @@ class CliffordSimulator:
         """
         Measure a Pauli operator using GF(2) operations.
         This involves solving a linear system over GF(2).
+
+        pauli_string holds the X bits of the operator, then its Z bits; a qubit
+        with both set carries Y. Returns (outcome, elapsed), outcome 0 for
+        eigenvalue +1 and 1 for -1. When the operator commutes with every
+        stabilizer the outcome is determined and is computed exactly. Otherwise
+        it is a fair coin, and the tableau is not updated to the
+        post-measurement state.
         """
         start_time = time.time()
+        n = self.n
+        stabilizers = self.stabilizer_matrix[:n]
+        pauli = [int(b) for b in pauli_string[:2 * n]]
 
         # Check if Pauli operator commutes with all stabilizers
         commutes = True
-        for i in range(self.n):  # Only check independent stabilizers
+        for row in stabilizers:
             inner_product = 0
-            for j in range(self.n):
+            for j in range(n):
                 # Symplectic inner product
-                inner_product ^= (self.stabilizer_matrix[i][j] & pauli_string[self.n + j])
-                inner_product ^= (self.stabilizer_matrix[i][self.n + j] & pauli_string[j])
+                inner_product ^= (row[j] & pauli[n + j])
+                inner_product ^= (row[n + j] & pauli[j])
 
             if inner_product == 1:
                 commutes = False
                 break
 
         if commutes:
-            # Deterministic outcome - use GF(2) solver to find result
-            try:
-                # Solve for the measurement outcome
-                system = [row[:2 * self.n] for row in self.stabilizer_matrix[:self.n]]
-                target = pauli_string[:2 * self.n]
-
-                if len(system) > 0 and len(system[0]) > 0:
-                    solution, _ = get_secret_integer_bitwise(system)
-                    outcome = len(solution) % 2  # Deterministic outcome
-                else:
-                    outcome = 0
-            except:
-                outcome = 0
+            # Then +P or -P is a product of stabilizer generators. Find which
+            # generators by solving sum_i a_i g_i = P over GF(2), multiply them
+            # out keeping track of the sign, and the sign is the outcome.
+            columns = [[row[c] for row in stabilizers] for c in range(2 * n)]
+            coefficients = solve_gf2_bitwise(columns, pauli)
+            if coefficients is None:
+                raise ValueError("the stabilizer rows do not generate a complete stabilizer group")
+            product = [0] * (2 * n + 1)  # the identity
+            for row, used in zip(stabilizers, coefficients):
+                if used:
+                    product = self._multiply_rows(row, product)
+            outcome = product[2 * n]
         else:
             # Random outcome
             outcome = random.randint(0, 1)
 
         elapsed = time.time() - start_time
         return outcome, elapsed
+
+    def _multiply_rows(self, a, b):
+        """Tableau row of the Pauli product a * b, sign included (rowsum)."""
+        n = self.n
+        exponent = 2 * a[2 * n] + 2 * b[2 * n]  # a power of i
+        for j in range(n):
+            exponent += _pauli_phase(a[j], a[n + j], b[j], b[n + j])
+        # Generators commute, so the product is real: exponent is 0 or 2 mod 4.
+        return [a[c] ^ b[c] for c in range(2 * n)] + [0 if exponent % 4 == 0 else 1]
 
     def simulate_clifford_circuit_bitwise(self, circuit_gates):
         """
@@ -361,24 +395,52 @@ class GraphStateProcessor:
         """
         Check graph isomorphism using GF(2) matrix operations.
         Important for graph state equivalence checking.
+
+        Isomorphic graphs have adjacency matrices of equal rank over GF(2) and
+        equal degree sequences, so those are compared first and settle most
+        "no" answers cheaply. Equal invariants do not make two graphs
+        isomorphic, though, so "yes" is only returned once an explicit vertex
+        mapping has been found. That search backtracks and is exponential in
+        the worst case; it is meant for graphs of the size used here.
         """
         start_time = time.time()
-
-        # Simplified isomorphism check using matrix properties
-        # In practice, this would use more sophisticated graph algorithms
-
-        # Check if adjacency matrices have same rank over GF(2)
-        try:
-            rank1, _ = get_secret_integer_bitwise(self.adjacency_matrix)
-            rank2, _ = get_secret_integer_bitwise(other_graph.adjacency_matrix)
-
-            # Simple check based on matrix properties
-            is_isomorphic = (len(rank1) == len(rank2))
-        except:
-            is_isomorphic = False
-
+        is_isomorphic = self._isomorphic_to(other_graph)
         elapsed = time.time() - start_time
         return is_isomorphic, elapsed
+
+    def _isomorphic_to(self, other_graph):
+        a, b = self.adjacency_matrix, other_graph.adjacency_matrix
+        n = len(a)
+        if n != len(b):
+            return False
+        if gf2_rank_bitwise(a) != gf2_rank_bitwise(b):
+            return False
+        degree_a = [sum(row) for row in a]
+        degree_b = [sum(row) for row in b]
+        if sorted(degree_a) != sorted(degree_b):
+            return False
+
+        # Map the vertices of a, highest degree first, onto unused vertices of b
+        # of the same degree, keeping every edge and non-edge consistent.
+        order = sorted(range(n), key=lambda v: -degree_a[v])
+        mapping = {}
+
+        def extend(index):
+            if index == n:
+                return True
+            v = order[index]
+            taken = set(mapping.values())
+            for w in range(n):
+                if w in taken or degree_b[w] != degree_a[v] or a[v][v] != b[w][w]:
+                    continue
+                if all(a[v][u] == b[w][image] for u, image in mapping.items()):
+                    mapping[v] = w
+                    if extend(index + 1):
+                        return True
+                    del mapping[v]
+            return False
+
+        return extend(0)
 
 
 def benchmark_quantum_applications():

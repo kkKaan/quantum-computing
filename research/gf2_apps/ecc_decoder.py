@@ -50,22 +50,33 @@ class HammingCode:
         return [[H[col][row] for col in range(self.n)] for row in range(self.r)]
 
     def encode(self, data_bits):
-        """Encode data bits into a codeword (simplified systematic encoding)."""
+        """Encode data bits into a codeword.
+
+        Column p of H (counting from 1) is p in binary, so the parity bits go
+        at the power-of-two positions 1, 2, 4, ... -- the only columns of H
+        that are unit vectors -- and the data bits fill the other positions in
+        order. The parity bit at position 2**i makes syndrome bit i zero, and
+        a single flipped bit then produces its own position as the syndrome,
+        which is what the syndrome decoders read.
+        """
         if len(data_bits) != self.k:
             raise ValueError(f"Data must be {self.k} bits long")
 
-        # For systematic encoding, we need the generator matrix
-        # This is simplified - in practice you'd compute G from H
-        codeword = data_bits + [0] * self.r
+        codeword = [0] * self.n
+        data = iter(data_bits)
+        for pos in range(1, self.n + 1):
+            if pos & (pos - 1):  # not a power of two: a data position
+                codeword[pos - 1] = next(data)
 
-        # Calculate parity bits (simplified)
+        # Each parity bit covers the positions whose index has bit i set; the
+        # other parity positions are not among them, so the order is free.
         for i in range(self.r):
             parity = 0
             for j in range(self.n):
                 parity ^= (self.H[i][j] & codeword[j])
-            codeword[self.k + i] = parity
+            codeword[(1 << i) - 1] = parity
 
-        return codeword[:self.n]
+        return codeword
 
     def syndrome_decode_bitwise(self, received_word):
         """

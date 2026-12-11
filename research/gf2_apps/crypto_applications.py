@@ -19,7 +19,7 @@ import numpy as np
 import random
 import time
 from gf2_solver import (pack_vector, unpack_vector, gaussian_elimination_GF2_bitwise,
-                        get_secret_integer_bitwise, get_secret_integer_generic)
+                        get_secret_integer_bitwise, get_secret_integer_generic, solve_gf2_bitwise)
 
 
 class LFSRAnalyzer:
@@ -38,39 +38,38 @@ class LFSRAnalyzer:
         shortest LFSR that generates the given sequence.
         
         This is crucial for cryptanalysis of stream ciphers.
+
+        Returns (c, L, elapsed): the connection polynomial c (c[0] = 1) and the
+        linear complexity L, so that s[i] = c[1] s[i-1] ^ ... ^ c[L] s[i-L]
+        for every i >= L.
         """
         start_time = time.time()
 
         n = len(sequence)
-        # Convert sequence to packed integers for faster processing
-        if n <= 64:  # Can fit in a single 64-bit integer
-            seq_packed = pack_vector(sequence)
 
-        # Initialize
-        c = [0] * n  # connection polynomial
-        b = [0] * n  # auxiliary polynomial
+        # Initialize. L can reach n, so both polynomials need n + 1 terms.
+        c = [0] * (n + 1)  # connection polynomial
+        b = [0] * (n + 1)  # c as it was before the last length change
         c[0] = b[0] = 1
-        l, m, d = 0, -1, 1
+        l, m = 0, -1
 
         for i in range(n):
-            # Compute discrepancy using bitwise operations
+            # Discrepancy: does the current LFSR predict s[i]?
             discrepancy = sequence[i]
             for j in range(1, l + 1):
                 discrepancy ^= (c[j] & sequence[i - j])
 
             if discrepancy == 1:
+                # c(x) += x^(i - m) b(x), over every term of b that fits
                 temp = c[:]
-                for j in range(n - i - 1):
-                    if j + i - m < n:
-                        c[j + i - m] ^= b[j]
+                shift = i - m
+                for j in range(n + 1 - shift):
+                    c[j + shift] ^= b[j]
 
                 if 2 * l <= i:
                     l = i + 1 - l
                     m = i
                     b = temp
-
-            d <<= 1
-            d &= ((1 << n) - 1)  # Keep within n bits
 
         elapsed = time.time() - start_time
 
@@ -174,22 +173,18 @@ class StreamCipherAnalyzer:
         """
         Algebraic attack using Gaussian elimination over GF(2).
         Used to solve polynomial systems arising from stream cipher cryptanalysis.
+
+        Returns (solution, success, elapsed). The solution is a bit string with
+        equations_matrix @ x == constants_vector, or None (and success False)
+        when the system has no solution.
         """
         start_time = time.time()
 
-        # Augment matrix with constants
-        augmented = []
-        for i, row in enumerate(equations_matrix):
-            augmented_row = row + [constants_vector[i]]
-            augmented.append(augmented_row)
-
-        # Use our optimized solver
-        try:
-            solution, solve_time = get_secret_integer_bitwise(equations_matrix)
-            success = True
-        except:
-            solution = None
-            success = False
+        # Solve the system itself, constants included. The null space of the
+        # coefficients alone answers equations_matrix @ x == 0 instead.
+        bits = solve_gf2_bitwise(equations_matrix, constants_vector)
+        solution = None if bits is None else "".join(str(bit) for bit in bits)
+        success = solution is not None
 
         elapsed = time.time() - start_time
         return solution, success, elapsed
@@ -198,6 +193,12 @@ class StreamCipherAnalyzer:
         """
         Guess-and-determine attack using fast GF(2) solving.
         Try different guesses for unknown bits and solve the resulting system.
+
+        Each row of cipher_equations is one equation: its coefficients, then
+        its constant in the last column. Returns (solutions, elapsed), where
+        solutions lists (guess_bits, solution) for every guess the equations
+        allow; each solution is a bit string that satisfies every equation and
+        carries the guessed bits at guess_positions.
         """
         start_time = time.time()
 
@@ -205,27 +206,29 @@ class StreamCipherAnalyzer:
         solutions = []
 
         for guess in range(num_guesses):
-            # Create modified equations with guessed values
-            modified_equations = [row[:] for row in cipher_equations]
-
-            # Substitute guessed values
             guess_bits = [(guess >> i) & 1 for i in range(len(guess_positions))]
-            for i, pos in enumerate(guess_positions):
-                for row in modified_equations:
-                    if len(row) > pos:
-                        # If this position has a 1, XOR with the guessed bit
-                        if row[pos] == 1:
-                            row[-1] ^= guess_bits[i]  # Assuming last column is constants
-                        row[pos] = 0  # Set to 0 since we've substituted
 
-            # Try to solve with this guess
-            try:
-                solution, _ = get_secret_integer_bitwise(modified_equations)
-                # Reconstruct full solution including guessed bits
-                full_solution = solution
-                solutions.append((guess_bits, full_solution))
-            except:
-                continue
+            # Substitute the guessed values: a guessed term is now known, so
+            # it moves to the constant side.
+            coefficients, constants = [], []
+            for row in cipher_equations:
+                row_coefficients, constant = list(row[:-1]), row[-1]
+                for bit, pos in zip(guess_bits, guess_positions):
+                    if row_coefficients[pos] == 1:
+                        constant ^= bit
+                    row_coefficients[pos] = 0
+                coefficients.append(row_coefficients)
+                constants.append(constant)
+
+            bits = solve_gf2_bitwise(coefficients, constants)
+            if bits is None:
+                continue  # this guess contradicts the equations
+
+            # The guessed variables no longer appear, so the solver left them
+            # at 0; put the guesses back.
+            for bit, pos in zip(guess_bits, guess_positions):
+                bits[pos] = bit
+            solutions.append((guess_bits, "".join(str(b) for b in bits)))
 
         elapsed = time.time() - start_time
         return solutions, elapsed

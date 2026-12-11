@@ -103,7 +103,7 @@ def create_circuit_4d():
     circuit.h(qreg_q[4])
     circuit.barrier(qreg_q[0], qreg_q[1], qreg_q[2], qreg_q[3], qreg_q[4])
     circuit.cx(qreg_q[0], qreg_q[4])
-    circuit.cx(qreg_q[1], qreg_q[4])
+    circuit.cx(qreg_q[3], qreg_q[4])
     circuit.ccx(qreg_q[1], qreg_q[2], qreg_q[4])
     circuit.barrier(qreg_q[0], qreg_q[1], qreg_q[2], qreg_q[3], qreg_q[4])
     circuit.h(qreg_q[0])

@@ -7,6 +7,7 @@ rather than a logical operator. Where the reference `ldpc` package is
 installed, the logical error rates are also compared against it.
 """
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -15,16 +16,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from benchmark import LDPC_AVAILABLE, make_reference
 from codes import surface_code, toric_style_hgp
 from decoders import BeliefPropagationDecoder, BPOSDDecoder, OSDDecoder
 from simulation import run_trials, sample_x_errors
-
-try:
-    from ldpc.bposd_decoder import BpOsdDecoder
-
-    LDPC_AVAILABLE = True
-except ImportError:
-    LDPC_AVAILABLE = False
 
 
 @pytest.fixture(scope="module")
@@ -107,6 +102,39 @@ def test_bp_converges_on_easy_syndromes(code):
     assert converged >= 45, f"BP converged on only {converged}/60 low-noise syndromes"
 
 
+def test_weight_one_check_fixes_its_bit():
+    """A check on a single bit states that bit's value outright."""
+    result = BeliefPropagationDecoder(np.array([[1]]), error_rate=0.1).decode(np.array([1]))
+    assert result.converged
+    assert result.correction.tolist() == [1]
+
+
+def test_bp_is_exact_on_a_tree_with_a_weight_one_check():
+    """On a cycle-free Tanner graph BP is exact, so it must solve every syndrome.
+
+    This H is invertible, so each syndrome has exactly one solution. A check
+    with a single bit used to send a message signed by that bit's own belief,
+    which pushed the bit away from the value the check demands; half of these
+    syndromes then never converged.
+    """
+    h = np.array([[1, 0, 0, 0], [1, 1, 0, 0], [0, 1, 1, 0], [0, 0, 1, 1]], dtype=np.uint8)
+    bp = BeliefPropagationDecoder(h, error_rate=0.1)
+    for bits in itertools.product((0, 1), repeat=h.shape[1]):
+        error = np.array(bits, dtype=np.uint8)
+        result = bp.decode((h @ error) & 1)
+        assert result.converged, f"no convergence for error {bits}"
+        assert np.array_equal(result.correction, error)
+
+
+def test_soft_output_is_the_posterior_behind_the_decision(code):
+    """OSD ranks qubits by these LLRs, so they must be the ones BP decided from."""
+    bp = BeliefPropagationDecoder(code.hz, error_rate=0.08)
+    rng = np.random.default_rng(29)
+    for _ in range(20):
+        llr, result = bp.soft_output(code.syndrome_z(sample_x_errors(code.n, 0.08, rng)))
+        assert np.array_equal((llr < 0).astype(np.uint8), result.correction)
+
+
 # ---------------------------------------------------------------------------
 # the code should actually protect
 # ---------------------------------------------------------------------------
@@ -147,32 +175,30 @@ def test_hypergraph_product_codes_decode(n1, n2):
 @pytest.mark.skipif(not LDPC_AVAILABLE, reason="the `ldpc` package is not installed")
 @pytest.mark.parametrize("p", [0.04, 0.08])
 def test_agrees_with_the_ldpc_reference(code, p):
-    """Same code, same error samples, same grading criterion.
+    """Same code, same error samples, same algorithm, same grading criterion.
 
-    Both decoders are approximations, so the rates are not expected to be
-    identical -- but they must agree to within a few standard errors, or one
-    of them is wrong.
+    ``make_reference`` configures `ldpc` to run the algorithm this decoder
+    runs, so the two must reach the same verdict sample by sample, not merely
+    similar rates on average: comparing two rates within their error bars
+    let a decoder with its OSD order reversed pass. The corrections
+    themselves may differ where OSD breaks ties between equally reliable
+    qubits in another order, so the verdicts are compared, not the
+    corrections.
     """
     trials = 300
     rng = np.random.default_rng(23)
     errors = [sample_x_errors(code.n, p, rng) for _ in range(trials)]
 
     mine = BPOSDDecoder(code.hz, error_rate=p, max_iter=32)
-    reference = BpOsdDecoder(
-        code.hz.astype(np.uint8), error_rate=p, max_iter=32,
-        bp_method="minimum_sum", osd_method="osd_0",
-    )
+    reference = make_reference(mine)
 
-    fails = {"mine": 0, "ref": 0}
+    disagreements = 0
     for error in errors:
         syndrome = code.syndrome_z(error)
-        fails["mine"] += code.is_logical_x_error((error ^ mine.decode(syndrome).correction) & 1)
+        mine_failed = code.is_logical_x_error((error ^ mine.decode(syndrome).correction) & 1)
         ref_correction = np.asarray(reference.decode(syndrome), dtype=np.uint8)
-        fails["ref"] += code.is_logical_x_error((error ^ ref_correction) & 1)
+        disagreements += mine_failed != code.is_logical_x_error((error ^ ref_correction) & 1)
 
-    rate_mine, rate_ref = fails["mine"] / trials, fails["ref"] / trials
-    spread = 3 * ((rate_ref * (1 - rate_ref) / trials) ** 0.5 + 0.01)
-    assert abs(rate_mine - rate_ref) <= spread, (
-        f"p={p}: this decoder {rate_mine:.3f} vs ldpc {rate_ref:.3f}, "
-        f"outside {spread:.3f}"
+    assert disagreements <= 0.03 * trials, (
+        f"p={p}: the two decoders disagree on {disagreements}/{trials} samples"
     )

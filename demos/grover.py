@@ -46,8 +46,18 @@ def grover_oracle(marked_states):
 
 
 def optimal_iterations(num_qubits, num_marked):
-    """Number of Grover iterations that maximises the marked-state amplitude."""
-    return max(1, math.floor(math.pi / 4 * math.sqrt(2**num_qubits / num_marked)))
+    """Number of Grover iterations that maximises the marked-state amplitude.
+
+    The uniform start state makes angle theta = asin(sqrt(M/N)) with the
+    unmarked subspace, and k iterations leave probability sin((2k+1) theta)**2
+    on the marked states. The best k is the integer nearest pi/(4 theta) - 1/2.
+    That is 0 once more than half of the states are marked: the uniform
+    start is already the best there is, and a single iteration would rotate
+    past the marked states. Forcing at least one iteration made marking 3 of 4
+    states yield the unmarked one on every shot.
+    """
+    theta = math.asin(math.sqrt(num_marked / 2**num_qubits))
+    return max(0, round(math.pi / (4 * theta) - 0.5))
 
 
 def build_grover_circuit(marked_states):

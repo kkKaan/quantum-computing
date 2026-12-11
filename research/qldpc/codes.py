@@ -11,6 +11,7 @@ construction rather than assumed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import gf2
 import numpy as np
@@ -57,6 +58,13 @@ def row_reduce(rows: np.ndarray) -> np.ndarray:
     return _to_array(reduced.matrix)
 
 
+def _read_only(rows: np.ndarray) -> np.ndarray:
+    """A read-only uint8 copy of ``rows``."""
+    rows = np.array(rows, dtype=np.uint8)
+    rows.flags.writeable = False
+    return rows
+
+
 def in_rowspace(vector: np.ndarray, rows: np.ndarray) -> bool:
     """Is ``vector`` in the GF(2) row space of ``rows``?"""
     rows = np.asarray(rows, dtype=np.uint8)
@@ -75,6 +83,10 @@ class CSSCode:
         hx: (mx, n) X-type checks. Detects Z errors.
         hz: (mz, n) Z-type checks. Detects X errors.
         name: Human-readable label used in benchmark output.
+
+    ``k`` and the logical operators are computed once and cached, because
+    grading a decode needs them on every sample. ``hx`` and ``hz`` are stored
+    as read-only copies so that the cache cannot go stale.
     """
 
     hx: np.ndarray
@@ -82,8 +94,8 @@ class CSSCode:
     name: str = "CSS"
 
     def __post_init__(self):
-        self.hx = np.asarray(self.hx, dtype=np.uint8)
-        self.hz = np.asarray(self.hz, dtype=np.uint8)
+        self.hx = _read_only(self.hx)
+        self.hz = _read_only(self.hz)
         if self.hx.shape[1] != self.hz.shape[1]:
             raise ValueError(
                 f"H_x and H_z must act on the same qubits: {self.hx.shape[1]} vs {self.hz.shape[1]}"
@@ -96,7 +108,7 @@ class CSSCode:
         """Number of physical qubits."""
         return self.hx.shape[1]
 
-    @property
+    @cached_property
     def k(self) -> int:
         """Number of logical qubits."""
         return self.n - gf2_rank(self.hx) - gf2_rank(self.hz)
@@ -114,10 +126,18 @@ class CSSCode:
         that are themselves X stabilizers (the row space of H_x) act trivially
         and are quotiented out.
         """
-        return self._logicals(self.hz, self.hx)
+        return self._logical_x_basis.copy()
 
     def logical_z(self) -> np.ndarray:
         """A basis of Z logical operators, as a (k, n) array."""
+        return self._logical_z_basis.copy()
+
+    @cached_property
+    def _logical_x_basis(self) -> np.ndarray:
+        return self._logicals(self.hz, self.hx)
+
+    @cached_property
+    def _logical_z_basis(self) -> np.ndarray:
         return self._logicals(self.hx, self.hz)
 
     def _logicals(self, commute_with: np.ndarray, quotient_by: np.ndarray) -> np.ndarray:
@@ -160,7 +180,7 @@ class CSSCode:
         residual = np.asarray(residual, dtype=np.uint8)
         if ((self.hz @ residual) & 1).any():
             return True  # not even back in the codespace
-        logicals = self.logical_z()
+        logicals = self._logical_z_basis
         if logicals.shape[0] == 0:
             return False
         return bool(((logicals @ residual) & 1).any())
@@ -170,7 +190,7 @@ class CSSCode:
         residual = np.asarray(residual, dtype=np.uint8)
         if ((self.hx @ residual) & 1).any():
             return True
-        logicals = self.logical_x()
+        logicals = self._logical_x_basis
         if logicals.shape[0] == 0:
             return False
         return bool(((logicals @ residual) & 1).any())

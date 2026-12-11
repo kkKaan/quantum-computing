@@ -2,7 +2,12 @@ import random
 
 import matplotlib.pyplot as plt
 import numpy as np
-from simon_amazon_test import get_secret_integer_bitwise, get_secret_integer_generic
+from simon_amazon_test import (
+    gaussian_elimination_GF2_bitwise,
+    get_secret_integer_bitwise,
+    get_secret_integer_generic,
+    pack_vector,
+)
 
 
 def generate_full_rank_binary_matrix(n, rank_deficit=1, density=0.95):
@@ -24,32 +29,13 @@ def generate_full_rank_binary_matrix(n, rank_deficit=1, density=0.95):
     Q = []  # list of columns, each column is a list of bits of length n
 
     def is_independent(new_col, cols):
-        # Check if new_col is in the GF(2) span of columns in 'cols'
-        # We'll do this by forming a matrix with the current columns and new_col and computing rank over GF(2)
-        if not cols:
-            return True
-        mat = np.array(cols + [new_col], dtype=np.int8).T  # shape: n x (len(cols)+1)
-        # Use numpy.linalg.matrix_rank on float version after converting entries to 0/1.
-        # Note: This is not strictly over GF(2), but for binary matrices it works if we reduce mod2.
-        # A better method would be to perform elimination mod2, but for moderate n this is acceptable.
-        # To mimic GF(2) arithmetic, we take rank over GF(2) by reducing each entry mod2.
-        # For simplicity, we use our own elimination in GF(2).
-        # We'll use a simple iterative method:
-        r = 0
-        m, k = mat.shape
-        used = set()
-        for col in range(k):
-            pivot_row = None
-            for i in range(r, m):
-                if mat[i, col] % 2 == 1:
-                    pivot_row = i
-                    break
-            if pivot_row is None:
-                continue
-            r += 1
-            if r == m:
-                break
-        return r == len(cols) + 1  # full rank if adding new_col increases rank by 1
+        # new_col is outside the GF(2) span of cols exactly when adding it raises
+        # the GF(2) rank. That rank needs real elimination: counting the columns
+        # that merely have a 1 at or below the current row, without clearing
+        # them, accepted dependent columns, and the "nullity 1" matrices came out
+        # with nullity 2 or more in over 40% of trials.
+        _, pivot_cols = gaussian_elimination_GF2_bitwise([pack_vector(c) for c in cols + [new_col]], n)
+        return len(pivot_cols) == len(cols) + 1
 
     # Iteratively generate num_indep independent columns.
     attempts = 0

@@ -16,6 +16,13 @@ from dataclasses import dataclass
 import gf2
 import numpy as np
 
+# Magnitude of the message a check with a single bit sends to that bit. Such a
+# check fixes its bit outright: the minimum over "the other bits" is a minimum
+# over nothing, i.e. infinite. A large finite value stands in for infinity so
+# that taking a message back out of the LLR it was added to never computes
+# inf - inf.
+_FIXED_BIT_LLR = 1e100
+
 
 @dataclass
 class DecodeResult:
@@ -64,6 +71,14 @@ class BeliefPropagationDecoder:
 
     def decode(self, syndrome: np.ndarray) -> DecodeResult:
         """Run BP against a syndrome and return the hard decision."""
+        return self.soft_output(syndrome)[1]
+
+    def soft_output(self, syndrome: np.ndarray) -> tuple[np.ndarray, DecodeResult]:
+        """Decode and also return the final per-qubit LLRs.
+
+        The LLRs are those the returned hard decision was read from, so callers
+        can rank qubits by reliability without running BP a second time.
+        """
         syndrome = np.asarray(syndrome, dtype=np.uint8)
         # messages[i][t] is the message from check i to its t-th neighbour
         messages = [np.zeros(len(nb)) for nb in self.check_neighbors]
@@ -72,22 +87,8 @@ class BeliefPropagationDecoder:
         for iteration in range(1, self.max_iter + 1):
             # --- check nodes -> bits (min-sum) ---
             for i, nb in enumerate(self.check_neighbors):
-                if nb.size == 0:
-                    continue
-                incoming = llr[nb] - messages[i]
-                signs = np.where(incoming >= 0, 1.0, -1.0)
-                mags = np.abs(incoming)
-                total_sign = np.prod(signs) * (1.0 if syndrome[i] == 0 else -1.0)
-
-                # For each edge: product of other signs, min of other magnitudes.
-                if nb.size == 1:
-                    outgoing = np.array([total_sign * self.prior_llr])
-                else:
-                    order = np.argsort(mags)
-                    smallest, second = mags[order[0]], mags[order[1]]
-                    other_min = np.where(np.arange(nb.size) == order[0], second, smallest)
-                    outgoing = total_sign * signs * other_min * self.ms_scale
-                messages[i] = outgoing
+                if nb.size:
+                    messages[i] = self._check_to_bits(llr[nb] - messages[i], syndrome[i])
 
             # --- bits: prior plus everything coming in ---
             llr = np.full(self.n, self.prior_llr, dtype=float)
@@ -96,38 +97,27 @@ class BeliefPropagationDecoder:
 
             hard = (llr < 0).astype(np.uint8)
             if np.array_equal((self.h @ hard) & 1, syndrome):
-                return DecodeResult(hard, True, iteration)
+                return llr, DecodeResult(hard, True, iteration)
 
-        return DecodeResult((llr < 0).astype(np.uint8), False, self.max_iter)
+        return llr, DecodeResult((llr < 0).astype(np.uint8), False, self.max_iter)
 
-    def soft_output(self, syndrome: np.ndarray) -> tuple[np.ndarray, DecodeResult]:
-        """Decode and also return the final per-qubit LLRs."""
-        result = self.decode(syndrome)
-        llr = np.full(self.n, self.prior_llr, dtype=float)
-        # Recompute the posterior for the returned decision so callers can rank
-        # qubits by reliability without re-running the whole schedule.
-        messages = [np.zeros(len(nb)) for nb in self.check_neighbors]
-        syndrome = np.asarray(syndrome, dtype=np.uint8)
-        for _ in range(min(result.iterations, self.max_iter)):
-            for i, nb in enumerate(self.check_neighbors):
-                if nb.size == 0:
-                    continue
-                incoming = llr[nb] - messages[i]
-                signs = np.where(incoming >= 0, 1.0, -1.0)
-                mags = np.abs(incoming)
-                total_sign = np.prod(signs) * (1.0 if syndrome[i] == 0 else -1.0)
-                if nb.size == 1:
-                    messages[i] = np.array([total_sign * self.prior_llr])
-                else:
-                    order = np.argsort(mags)
-                    other_min = np.where(
-                        np.arange(nb.size) == order[0], mags[order[1]], mags[order[0]]
-                    )
-                    messages[i] = total_sign * signs * other_min * self.ms_scale
-            llr = np.full(self.n, self.prior_llr, dtype=float)
-            for i, nb in enumerate(self.check_neighbors):
-                np.add.at(llr, nb, messages[i])
-        return llr, result
+    def _check_to_bits(self, incoming: np.ndarray, syndrome_bit: int) -> np.ndarray:
+        """Min-sum messages from one check to each of its bits.
+
+        Each bit gets the product of the *other* bits' signs, flipped when the
+        check is violated, times the minimum of the other bits' magnitudes.
+        """
+        parity = 1.0 if syndrome_bit == 0 else -1.0
+        if incoming.size == 1:
+            # The check names its only bit's value; that bit's own belief has
+            # no say in it.
+            return np.array([parity * _FIXED_BIT_LLR])
+        signs = np.where(incoming >= 0, 1.0, -1.0)
+        mags = np.abs(incoming)
+        order = np.argsort(mags)
+        other_min = np.where(np.arange(incoming.size) == order[0], mags[order[1]], mags[order[0]])
+        # Every sign is +-1, so multiplying the product by a bit's own sign removes it.
+        return parity * np.prod(signs) * signs * other_min * self.ms_scale
 
 
 class OSDDecoder:
