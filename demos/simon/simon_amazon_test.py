@@ -5,6 +5,7 @@ from fractions import Fraction
 import numpy as np
 from braket.circuits import Circuit
 from braket.devices import LocalSimulator
+from simons_utils import simons_oracle  # noqa: F401 -- registers Circuit.simons_oracle
 
 # Import the galois library if you want to compare timing (we use it only for comparison here)
 
@@ -28,11 +29,17 @@ def get_all_combinations(vectors):
 def is_independent_set(vectors):
     """
     Check whether a set of vectors (each as list of bits) is linearly independent
-    over the reals (which agrees with GF(2) independence for 0/1 vectors).
+    over GF(2).
+
+    Independence over the reals is a different question: [[1,1,0],[0,1,1],[1,0,1]]
+    has real rank 3 but GF(2) rank 2, because the rows XOR to zero. Selecting
+    Simon equations with the real rank left a null space of dimension two or
+    more, and the solver then returned a wrong secret.
     """
-    matrix = np.array(vectors, dtype=float)
-    rank = np.linalg.matrix_rank(matrix)
-    return rank == len(vectors)
+    if len(vectors) == 0:
+        return True
+    _, pivot_cols = gaussian_elimination_GF2_bitwise([pack_vector(v) for v in vectors], len(vectors[0]))
+    return len(pivot_cols) == len(vectors)
 
 
 def get_independent_set(samples):
@@ -153,7 +160,9 @@ def pack_vector(vec):
     """
     out = 0
     for i, bit in enumerate(vec):
-        out |= (bit & 1) << i
+        # int() first: a NumPy integer would shift within its own fixed width
+        # and silently drop every bit past it.
+        out |= (int(bit) & 1) << i
     return out
 
 

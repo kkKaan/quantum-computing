@@ -10,6 +10,8 @@ Functions:
 - gaussian_elimination_GF2_bitwise: Fast Gaussian elimination over GF(2)
 - get_secret_integer_bitwise: Fast nullspace solver
 - get_secret_integer_generic: Generic nullspace solver for comparison
+- solve_gf2_bitwise: Solve A x = b (the null space solvers only handle b = 0)
+- gf2_rank_bitwise: Rank over GF(2)
 """
 
 import time
@@ -23,7 +25,9 @@ def pack_vector(vec):
     """
     out = 0
     for i, bit in enumerate(vec):
-        out |= (bit & 1) << i
+        # int() first: a NumPy integer would shift within its own fixed width
+        # and silently drop every bit past it.
+        out |= (int(bit) & 1) << i
     return out
 
 
@@ -122,6 +126,51 @@ def get_secret_integer_bitwise(matrix):
     # Previously we reversed the bits; remove that reversal to use the order returned by unpack_vector.
     sol_str = "".join(str(b) for b in sol_bits)
     return sol_str, elapsed_time
+
+
+def solve_gf2_bitwise(matrix, vector):
+    """
+    Find one x with matrix @ x == vector over GF(2).
+
+    get_secret_integer_bitwise is not a substitute: it returns a vector of the
+    null space, a solution of matrix @ x == 0, whatever the right-hand side.
+
+    Parameters:
+       matrix : m x n binary matrix, as a list of rows.
+       vector : right-hand side, m bits.
+
+    Returns:
+       The solution as a list of n bits, with every free variable set to 0, or
+       None if the system has no solution.
+    """
+    if len(matrix) != len(vector):
+        raise ValueError(f"{len(matrix)} equations but {len(vector)} right-hand sides")
+    n = len(matrix[0])
+    # Pack each row with its right-hand side as bit n.
+    rows = [pack_vector(row) | (int(rhs) & 1) << n for row, rhs in zip(matrix, vector)]
+    echelon, pivot_cols = gaussian_elimination_GF2_bitwise(rows, n)
+
+    # Rows past the last pivot have no coefficients left: a 1 there reads 0 = 1.
+    if any((row >> n) & 1 for row in echelon[len(pivot_cols):]):
+        return None
+
+    x = [0] * n
+    for i in reversed(range(len(pivot_cols))):
+        p = pivot_cols[i]
+        value = (echelon[i] >> n) & 1
+        for j in range(p + 1, n):
+            if (echelon[i] >> j) & 1:
+                value ^= x[j]
+        x[p] = value
+    return x
+
+
+def gf2_rank_bitwise(matrix):
+    """Rank over GF(2) of a binary matrix given as a list of rows."""
+    if len(matrix) == 0:
+        return 0
+    _, pivot_cols = gaussian_elimination_GF2_bitwise([pack_vector(row) for row in matrix], len(matrix[0]))
+    return len(pivot_cols)
 
 
 def modinv(a, p):

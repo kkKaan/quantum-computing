@@ -7,11 +7,17 @@ sets out:
 * Both decoders see the **same error samples**, drawn from a shared seed. A
   logical error rate compared across different noise realisations is not a
   comparison.
+* Both run the **same algorithm**: min-sum BP with the same scaling factor,
+  schedule, prior and iteration cap, then OSD-0. `ldpc` defaults to unscaled
+  min-sum, so its scaling factor is set explicitly from this decoder's.
 * Both are graded by the **same criterion**: whether ``error XOR correction``
   acts as a logical operator. Grading on ``error == correction`` counts every
   degenerate success as a failure and flatters nothing.
 * Rates are reported with a standard error, so a difference smaller than the
   error bars is not read as a difference.
+* Seeds are derived from the code name and error rate with a stable hash and
+  recorded in the JSON report, so every number can be reproduced.
+* Only the decode calls are timed; grading happens outside the clock.
 * The speed column is reported but **not** presented as a contest. `ldpc` is a
   compiled C++ extension; this is pure Python plus NumPy plus the `gf2`
   package. Losing on wall time is the expected outcome and says nothing about
@@ -35,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from codes import CSSCode, surface_code, toric_style_hgp
 from decoders import BPOSDDecoder
-from simulation import sample_x_errors
+from simulation import sample_x_errors, stable_seed
 
 try:
     from ldpc.bposd_decoder import BpOsdDecoder
@@ -50,8 +56,45 @@ def grade(code: CSSCode, error: np.ndarray, correction: np.ndarray) -> bool:
     return code.is_logical_x_error((error ^ np.asarray(correction, dtype=np.uint8)) & 1)
 
 
+def make_reference(mine: BPOSDDecoder) -> BpOsdDecoder:
+    """The `ldpc` BP+OSD decoder, configured to run the same algorithm as ``mine``.
+
+    Every setting is copied rather than left to `ldpc`'s defaults. In
+    particular `ldpc` defaults to unscaled min-sum (a factor of 1.0) while this
+    decoder scales by ``ms_scale``; leaving the factor out compares two
+    different algorithms, and then a gap between the rates says nothing about
+    whether either implementation is right.
+    """
+    return BpOsdDecoder(
+        np.array(mine.h, dtype=np.uint8),
+        error_rate=mine.bp.error_rate,
+        max_iter=mine.bp.max_iter,
+        bp_method="minimum_sum",
+        ms_scaling_factor=mine.bp.ms_scale,
+        schedule="parallel",
+        osd_method="osd_0",
+        input_vector_type="syndrome",
+    )
+
+
+def _tally(code: CSSCode, errors: list, syndromes: list, corrections: list, seconds: float) -> dict:
+    """Grade a decoder's corrections. Runs after the clock has stopped."""
+    failures = inconsistent = 0
+    for error, syndrome, correction in zip(errors, syndromes, corrections, strict=True):
+        correction = np.asarray(correction, dtype=np.uint8)
+        if not np.array_equal((code.hz @ correction) & 1, syndrome):
+            inconsistent += 1
+        failures += grade(code, error, correction)
+    return {"logical_errors": failures, "seconds": seconds, "syndrome_inconsistent": inconsistent}
+
+
 def run_pair(code: CSSCode, physical_error_rate: float, trials: int, seed: int) -> dict:
-    """Run both decoders over identical error samples."""
+    """Run both decoders over identical error samples.
+
+    Only the decode calls are timed. Grading is bookkeeping, not decoding, and
+    inside the timed loop it would be charged to both decoders alike, shrinking
+    the ratio between a fast decoder and a slow one.
+    """
     rng = np.random.default_rng(seed)
     errors = [sample_x_errors(code.n, physical_error_rate, rng) for _ in range(trials)]
     syndromes = [code.syndrome_z(e) for e in errors]
@@ -60,41 +103,18 @@ def run_pair(code: CSSCode, physical_error_rate: float, trials: int, seed: int) 
 
     mine = BPOSDDecoder(code.hz, error_rate=physical_error_rate, max_iter=32)
     start = time.perf_counter()
-    failures = osd_used = inconsistent = 0
-    for error, syndrome in zip(errors, syndromes, strict=True):
-        result = mine.decode(syndrome)
-        osd_used += bool(result.used_osd)
-        if not np.array_equal((code.hz @ result.correction) & 1, syndrome):
-            inconsistent += 1
-        failures += grade(code, error, result.correction)
-    out["gf2-bposd"] = {
-        "logical_errors": failures,
-        "seconds": time.perf_counter() - start,
-        "osd_invocations": osd_used,
-        "syndrome_inconsistent": inconsistent,
-    }
+    results = [mine.decode(syndrome) for syndrome in syndromes]
+    seconds = time.perf_counter() - start
+    out["gf2-bposd"] = _tally(code, errors, syndromes, [r.correction for r in results], seconds)
+    out["gf2-bposd"]["osd_invocations"] = sum(bool(r.used_osd) for r in results)
 
     if LDPC_AVAILABLE:
-        reference = BpOsdDecoder(
-            code.hz.astype(np.uint8),
-            error_rate=physical_error_rate,
-            max_iter=32,
-            bp_method="minimum_sum",
-            osd_method="osd_0",
-        )
+        reference = make_reference(mine)
         start = time.perf_counter()
-        failures = inconsistent = 0
-        for error, syndrome in zip(errors, syndromes, strict=True):
-            correction = np.asarray(reference.decode(syndrome), dtype=np.uint8)
-            if not np.array_equal((code.hz @ correction) & 1, syndrome):
-                inconsistent += 1
-            failures += grade(code, error, correction)
-        out["ldpc-bposd"] = {
-            "logical_errors": failures,
-            "seconds": time.perf_counter() - start,
-            "osd_invocations": None,
-            "syndrome_inconsistent": inconsistent,
-        }
+        corrections = [reference.decode(syndrome) for syndrome in syndromes]
+        seconds = time.perf_counter() - start
+        out["ldpc-bposd"] = _tally(code, errors, syndromes, corrections, seconds)
+        out["ldpc-bposd"]["osd_invocations"] = None
 
     for stats in out.values():
         p = stats["logical_errors"] / trials
@@ -130,7 +150,8 @@ def main() -> None:
 
     for code in codes:
         for p in rates:
-            stats = run_pair(code, p, args.trials, seed=hash((code.name, p)) % 2**31)
+            seed = stable_seed(code.name, p)
+            stats = run_pair(code, p, args.trials, seed=seed)
             mine = stats["gf2-bposd"]
             ref = stats.get("ldpc-bposd")
 
@@ -143,7 +164,7 @@ def main() -> None:
             )
 
             report["results"].append(
-                {"code": code.name, "n": code.n, "k": code.k, "p": p, **stats}
+                {"code": code.name, "n": code.n, "k": code.k, "p": p, "seed": seed, **stats}
             )
 
     args.json.write_text(json.dumps(report, indent=2, default=str))

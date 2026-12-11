@@ -1,13 +1,14 @@
-# Runtime dependencies for the simulations in source/.
+# Runtime dependencies for the code in demos/ and research/.
 # Qiskit 2.x: the 1.x APIs used previously (Aer.get_backend, MCMT,
 # GroverOperator, channel="ibm_quantum") are deprecated or removed.
 qiskit>=2.0
 qiskit-aer>=0.15
 numpy>=1.23
+gf2>=0.1.2                     # research/qldpc: GF(2) rank and linear solves
 
 # Optional, per script:
 #   qiskit-ibm-runtime>=0.30   grover.py --hardware
-#   amazon-braket-sdk>=1.100   source/simon/simon_amazon*.py
+#   amazon-braket-sdk>=1.100   demos/simon/simon_amazon*.py
 #   matplotlib>=3.7            benchmark plotting
 #   pytest>=8.0                the test suites
 

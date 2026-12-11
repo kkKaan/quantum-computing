@@ -34,7 +34,7 @@ grading criterion, and the limitations.
 
 ```bash
 cd research/qldpc
-python -m pytest tests/ -q      # 42 tests
+python -m pytest tests/ -q      # 49 tests
 python benchmark.py --quick
 ```
 
@@ -66,7 +66,7 @@ while `s · s = 1` for any odd-weight `s`, so the secret can never be measured.
 ## Testing
 
 ```bash
-python -m pytest research/qldpc/tests demos/simon research/gf2_apps -q
+python -m pytest research/qldpc/tests demos research/gf2_apps -q
 ```
 
 Every test asserts an outcome. That is deliberate: the bugs previously in this

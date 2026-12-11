@@ -1,8 +1,7 @@
 from braket.circuits import Circuit, circuit
 from braket.devices import LocalSimulator
-from simons_utils import simons_oracle
-import numpy as np
-from sympy import Matrix
+from simon import gf2_rank, recover_secret
+from simons_utils import simons_oracle  # noqa: F401 -- registers Circuit.simons_oracle
 
 import matplotlib.pyplot as plt
 
@@ -77,45 +76,25 @@ if __name__ == '__main__':
     for a in string_list:
         print(a)  # to show all the bit strings
 
-    M = Matrix(string_list).T
-
     ######
 
-    # Construct the agumented matrix
-    M_I = Matrix(np.hstack([M, np.eye(M.shape[0], dtype=int)]))
-
-    # Perform row reduction, working modulo 2. We use the iszerofunc property of rref
-    # to perform the Gaussian elimination over the finite field.
-    M_I_rref = M_I.rref(iszerofunc=lambda x: x % 2 == 0)
-
-    # In row reduced echelon form, we can end up with a solution outside of the finite field {0,1}.
-    # Thus, we need to revert the matrix back to this field by treating fractions as a modular inverse.
-    # Since the denominator will always be odd (i.e. 1 mod 2), it can be ignored.
-
-    # Helper function to treat fractions as modular inverse:
-    def mod2(x):
-        return x.as_numer_denom()[0] % 2
-
-    # Print MI_rref in a more readable format
-    print('The row reduced echelon form of the augmented matrix is:')
-    for row in M_I_rref[0].tolist():
-        print(row)
-
-    # Apply our helper function to the matrix
-    M_I_final = M_I_rref[0].applyfunc(mod2)
-
-    # Extract the kernel of M from the remaining columns of the last row, when s is nonzero.
-    if all(value == 0 for value in M_I_final[-1, :M.shape[1]]):
-        result_s = "".join(str(c) for c in M_I_final[-1, M.shape[1]:])
-
-    # Otherwise, the sub-matrix will be full rank, so just set s=0...0
-    else:
-        result_s = '0' * M.shape[0]
+    # Each measured y satisfies y . s = 0 (mod 2), so s spans the null space of
+    # the measurements over GF(2). This used to row-reduce with sympy's
+    # rref(iszerofunc=...), but sympy eliminates integer matrices over the
+    # rationals and never calls iszerofunc: measurements of GF(2) rank n - 1
+    # came out with full rank, and the answer was always 0...0.
+    # The all-zero outcome adds no equation, but keeps n = 1 well defined.
+    # Only the zero string is orthogonal to n independent outcomes, and
+    # recover_secret returns None while several candidates remain.
+    equations = list(new_results)
+    result_s = '0' * n if gf2_rank(equations) == n else recover_secret(equations, n)
 
     # Check whether result_s is equal to initial s:
     print('Secret string: ' + s)
-    print('Result string: ' + result_s)
-    if (result_s == s):
+    print('Result string: ' + str(result_s))
+    if result_s is None:
+        print('The measurements do not determine s yet. Please rerun Simon\'s algorithm.')
+    elif result_s == s:
         print('We found the correct answer.')
     else:
         print('Error. The answer is wrong!')

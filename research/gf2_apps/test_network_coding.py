@@ -11,7 +11,7 @@ import random
 
 import numpy as np
 import pytest
-from network_coding import ErasureDecoder, NetworkCoder
+from network_coding import ErasureDecoder, NetworkCoder, demo_content_distribution
 
 
 @pytest.fixture
@@ -139,3 +139,52 @@ def test_recovery_rate_is_reported_honestly():
     coder.generate_generator_matrix()
     rate = coder.erasure_recovery_rate()
     assert 0.0 <= rate <= 1.0
+
+
+def test_sampled_recovery_rate_matches_the_exhaustive_rate():
+    """Sampling must estimate the same quantity the exhaustive count computes.
+
+    The loss count used to be drawn uniformly, which over-weights the few
+    light-loss patterns; for (8, 12) the sampled rate came out about 0.25
+    above the exhaustive one, and generate_generator_matrix ranked candidate
+    matrices on that inflated score.
+    """
+    random.seed(0)
+    coder = ErasureDecoder(8, 12)
+    coder.generate_generator_matrix()
+    exhaustive = coder.erasure_recovery_rate()
+    sampled = coder.erasure_recovery_rate(samples=4000)
+    assert abs(sampled - exhaustive) < 0.04, f"sampled {sampled:.3f} vs exhaustive {exhaustive:.3f}"
+
+
+# ---------------------------------------------------------------------------
+# the content distribution demo
+# ---------------------------------------------------------------------------
+def test_erasure_decode_rejects_a_partial_survivor_list(rng):
+    """Survivors are matched to positions by order, so all of them are needed."""
+    k, n, packet_size = 8, 12, 16
+    coder = ErasureDecoder(k, n)
+    coder.generate_generator_matrix()
+    data = [[rng.getrandbits(1) for _ in range(packet_size)] for _ in range(k)]
+    encoded, _ = coder.encode_systematic_bitwise(data)
+    losses = [0, 1, 2]
+    survivors = [encoded[i] for i in range(n) if i not in losses]
+
+    with pytest.raises(ValueError, match="one packet per surviving position"):
+        coder.decode_erasures_bitwise(survivors[:k], losses)
+
+
+def test_content_distribution_demo_recovers_whenever_the_losses_allow(capsys):
+    """Either the file comes back intact or the losses really were unrecoverable.
+
+    The demo used to hand the decoder only the first k survivors. Whenever the
+    decoder needed a later one, it indexed past the end of that list, and the
+    demo printed the IndexError as an ordinary decoding failure.
+    """
+    for seed in range(20):
+        random.seed(seed)
+        demo_content_distribution()
+        out = capsys.readouterr().out
+        assert "File recovery successful: True" in out or "do not span the message space" in out, (
+            f"seed {seed}:\n{out}"
+        )

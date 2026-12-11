@@ -142,6 +142,27 @@ def test_logical_residual_is_a_logical_error():
         assert code.is_logical_x_error(op)
 
 
+def test_cached_logicals_cannot_be_corrupted():
+    """k and the logical operators are computed once, so their inputs are frozen.
+
+    Grading asks for the logical operators on every sample; recomputing them
+    each time dominated the benchmark's timings. Caching is only sound if the
+    checks cannot change afterwards and callers cannot edit the cached basis.
+    """
+    base = surface_code(3)
+    hz = base.hz.copy()
+    code = CSSCode(base.hx, hz)
+    with pytest.raises(ValueError, match="read-only"):
+        code.hz[0, 0] ^= 1
+    hz[0, 0] ^= 1  # the caller's own array is copied, not frozen
+    assert code.k == 1
+
+    handed_out = code.logical_x()
+    handed_out[:] = 0
+    assert code.logical_x().any()
+    assert code.is_logical_x_error(code.logical_x()[0])
+
+
 def test_residual_outside_the_codespace_is_an_error():
     """A residual with a non-zero syndrome has not been corrected at all."""
     code = surface_code(3)
